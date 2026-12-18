@@ -1,5 +1,8 @@
 // Zostaví index pre vyhľadávanie HomeSystem.sk z XML exportu Shoptetu.
 // Spúšťa ho GitHub Actions každých 15 minút. Odkaz na export je v tajomstve EXPORT_URL.
+// v1.6 (16. 12. 2026): články blogu navyše do clanky.json / clanky-cs.json / clanky-en.json – titulný obrázok (og:image),
+//   dátum, kódy produktov, na ktoré článok odkazuje (data-hs-p aj bežné odkazy v texte), a ich výrobcovia.
+//   Používa ho hs-produkt.js v13 pre sekciu „Súvisiace články“. Článok sa znova stiahne po 3 dňoch (najviac 40 za beh).
 // v1.5 (25. 11. 2026): produkty Karlik (výrobca Karlik, externý sklad) idú do samostatného karlik.json / karlik-cs.json / karlik-en.json
 //   (len kód, názov, adresa, obrázok, cena, dostupnosť, EAN) – hs-search.js v1.7 ho stiahne až pri dopyte, ktorý ho potrebuje.
 // v1.4 (18. 11. 2026): aj produkty „len cez URL“ (VISIBILITY detailOnly) s príznakom h:1 – bez tp/sd, nie v bazar.json ani novinkách;
@@ -142,7 +145,7 @@ export function pricesFromXml(xml) {
 }
 
 /* ---------- pomocné stiahnutie ---------- */
-const UA = 'HomeSystem-search-index/1.5';
+const UA = 'HomeSystem-search-index/1.6';
 const label = (url) => url === EXPORT_URL ? 'export' : url.replace(/[?#].*$/, '');
 async function get(url, tries = 3, headers = {}) {
   for (let t = 1; ; t++) {
@@ -171,6 +174,27 @@ const spaced = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-
 const slug = (s) => '/' + (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '/';
 const slugRaw = (s) => '/' + (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '-') + '/';
 const stripTags = (h) => decode(h.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+
+/* ---------- v1.6: článok blogu → údaje pre „Súvisiace články“ ---------- */
+const metaVal = (h, re1, re2) => decode(((h.match(re1) || h.match(re2) || [])[1] || '').trim());
+export function articleFromHtml(u, h, codeByUrl) {
+  const t = stripTags((h.match(/<h1[^>]*>([\s\S]*?)<\/h1>/) || h.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '');
+  const d = metaVal(h, /<meta\s+name="description"\s+content="([^"]*)"/, /<meta\s+content="([^"]*)"\s+name="description"/);
+  const i = metaVal(h, /<meta\s+property="og:image"\s+content="([^"]*)"/, /<meta\s+content="([^"]*)"\s+property="og:image"/);
+  const pt = metaVal(h, /article:published_time"\s+content="([^"]*)"/, /content="([^"]*)"\s+property="article:published_time"/);
+  let dt = '';
+  const m = pt.match(/^(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4})/);
+  if (m) dt = m[3] + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0');
+  else if (/^\d{4}-\d{2}-\d{2}/.test(pt)) dt = pt.slice(0, 10);
+  // len obsah článku (nie menu, bočný stĺpec ani pätička)
+  const s = h.indexOf('news-item-detail'), e = s >= 0 ? h.indexOf('</main>', s) : -1;
+  const body = s >= 0 ? h.slice(s, e > s ? e : undefined) : '';
+  const codes = [];
+  const add = (p) => { const c = codeByUrl.get(p); if (c && !codes.includes(c)) codes.push(c); };
+  for (const x of body.matchAll(/data-hs-p="([^"]+)"/g)) add(x[1]);
+  for (const x of body.matchAll(/href="(?:https?:\/\/[^/"]+)?(\/[^"#?\s]+\/)"/g)) add(x[1]);
+  return { u, t, d, i, dt, c: codes };
+}
 
 // Shoptet posiela export v jazyku, ktorý má nastavená relácia -> pre každý jazyk vlastná relácia s cookies.
 async function langSession(lang) {
@@ -269,24 +293,42 @@ async function buildLang(L, sitemap, smap, base, prev) {
   // články z blogu jazyka
   const blogRe = new RegExp('<loc>https?:\\/\\/[^/<]+(' + (L.prefix ? L.prefix.replace('/', '\\/') : '') + '\\/blog\\/[^<]+)<\\/loc>', 'g');
   const blogUrls = [...new Set([...sitemap.matchAll(blogRe)].map((m) => m[1]))].filter((u) => !/\/blog\/(strana|page)-?\d/.test(u));
-  // články, ktoré už poznáme z predchádzajúceho indexu, znovu nesťahujeme (šetrnosť k Shoptetu)
-  const known = new Map(((prev && prev.a) || []).map((a) => [a.u, a]));
-  const articles = blogUrls.filter((u) => known.has(u)).map((u) => known.get(u));
-  const todo = blogUrls.filter((u) => !known.has(u));
+  // v1.6: podrobnosti článkov (clanky.json) – čerstvé (do 3 dní) z predchádzajúceho behu sa nesťahujú (šetrnosť k Shoptetu)
+  const cFile = L.file.replace('index', 'clanky');
+  const prevC = await previous(PAGES, cFile);
+  const codeByUrl = new Map(), manByCode = new Map(), codeSet = new Set(products.map((p) => p.c));
+  for (const p of products) { if (!codeByUrl.has(p.u)) codeByUrl.set(p.u, p.c); if (p.m) manByCode.set(p.c, p.m); }
+  const now = Date.now(), FRESH = 3 * 864e5, MAX_FETCH = 40;
+  const cache = new Map(((prevC && prevC.a) || []).map((a) => [a.u, a]));
+  const fresh = (a) => a && a.r && now - Date.parse(a.r) < FRESH;
+  const todo = blogUrls.filter((u) => !fresh(cache.get(u)))
+    .sort((a, b) => (cache.has(a) ? Date.parse(cache.get(a).r || 0) : -1) - (cache.has(b) ? Date.parse(cache.get(b).r || 0) : -1))
+    .slice(0, MAX_FETCH);
   let bi = 0;
   const worker = async () => {
     while (bi < todo.length) {
       const u = todo[bi++];
       await sleep(300);
       try {
-        const h = await get(SHOP + u, 2);
-        const t = stripTags((h.match(/<h1[^>]*>([\s\S]*?)<\/h1>/) || h.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '');
-        const d = decode(((h.match(/<meta\s+name="description"\s+content="([^"]*)"/) || [])[1] || '').trim());
-        if (t) articles.push({ u, t, d });
+        const a = articleFromHtml(u, await get(SHOP + u, 2), codeByUrl);
+        if (a.t) cache.set(u, Object.assign(a, { r: new Date().toISOString() }));
       } catch (e) { /* jeden článok nevadí */ }
     }
   };
   await Promise.all(Array.from({ length: 2 }, worker));
+  const clanky = blogUrls.map((u) => cache.get(u)).filter((a) => a && a.t).map((a) => {
+    const c = (a.c || []).filter((k) => codeSet.has(k));
+    // výrobca sa počíta, len keď má v článku aspoň 2 produkty (alebo je to jediný produkt článku)
+    const cnt = {}; for (const k of c) { const v = manByCode.get(k); if (v) cnt[v] = (cnt[v] || 0) + 1; }
+    const m = Object.keys(cnt).filter((v) => cnt[v] >= 2 || c.length === 1);
+    return { u: a.u, t: a.t, d: a.d || '', i: a.i || '', dt: a.dt || '', c, m, r: a.r };
+  }).sort((a, b) => (b.dt || '').localeCompare(a.dt || '') || a.u.localeCompare(b.u));
+  if (clanky.length) writeFileSync(OUT + '/' + cFile, JSON.stringify({ v: new Date().toISOString(), lang: L.code, a: clanky }));
+  else await keepPrevious(cFile, 'žiadne články');
+  console.log(L.code + ': články', clanky.length, '(stiahnutých ' + todo.length + '), s produktmi', clanky.filter((a) => a.c.length).length);
+  // index pre vyhľadávanie: len názov a popis; články, ktoré ešte nie sú v clanky.json, z predchádzajúceho indexu
+  const known = new Map(((prev && prev.a) || []).map((a) => [a.u, a]));
+  const articles = blogUrls.map((u) => cache.get(u) || known.get(u)).filter((a) => a && a.t).map((a) => ({ u: a.u, t: a.t, d: a.d || '' }));
   articles.sort((a, b) => a.u.localeCompare(b.u));
 
   // Karlik: odkazy z menu jazyka
